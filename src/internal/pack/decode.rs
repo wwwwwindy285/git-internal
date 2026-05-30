@@ -167,10 +167,10 @@ impl Pack {
 
                 // Check if the magic bytes match "PACK"
                 if magic != *b"PACK" {
-                    // If not, return an error indicating invalid pack header
+                    let actual_str = std::str::from_utf8(&magic).unwrap_or("<invalid utf8>");
                     return Err(GitError::InvalidPackHeader(format!(
-                        "{},{},{},{}",
-                        magic[0], magic[1], magic[2], magic[3]
+                        "Expected 'PACK' at start of pack file, got '{}' (bytes: {},{},{},{})",
+                        actual_str, magic[0], magic[1], magic[2], magic[3]
                     )));
                 }
             }
@@ -249,7 +249,6 @@ impl Pack {
 
         let mut counting_reader = CountingReader::new(pack);
         // Create a new Zlib decoder with the original data
-        //let mut deflate = ZlibDecoder::new(pack);
         let mut deflate = ZlibDecoder::new(&mut counting_reader);
         // Attempt to read data to the end of the buffer
         match deflate.read_to_end(&mut buf) {
@@ -268,9 +267,10 @@ impl Pack {
                 }
             }
             Err(e) => {
-                // If there is an error in reading, return a GitError
+                let input_bytes = counting_reader.bytes_read;
                 Err(GitError::InvalidPackFile(format!(
-                    "Decompression error: {e}"
+                    "Zlib decompression failed after reading {} input bytes (expected output size {}): {}",
+                    input_bytes, expected_size, e
                 )))
             }
         }
@@ -326,19 +326,22 @@ impl Pack {
                 )))
             }
             ObjectType::OffsetDelta | ObjectType::OffsetZstdelta => {
-                let (delta_offset, bytes) = utils::read_offset_encoding(&mut reader).unwrap();
+                let (delta_offset, bytes) =
+                    utils::read_offset_encoding(&mut reader).map_err(|e| {
+                        GitError::InvalidPackFile(format!("Failed to read offset delta: {}", e))
+                    })?;
                 *offset += bytes;
 
                 let (data, raw_size) = Pack::decompress_data(&mut reader, size)?;
                 *offset += raw_size;
 
                 // Count the base object offset: the current offset - delta offset
-                let base_offset = init_offset
-                    .checked_sub(delta_offset as usize)
-                    .ok_or_else(|| {
-                        GitError::InvalidObjectInfo("Invalid OffsetDelta offset".to_string())
-                    })
-                    .unwrap();
+                let base_offset =
+                    init_offset
+                        .checked_sub(delta_offset as usize)
+                        .ok_or_else(|| {
+                            GitError::InvalidObjectInfo("Invalid OffsetDelta offset".to_string())
+                        })?;
 
                 let mut reader = Cursor::new(&data);
                 let (_, final_size) = utils::read_delta_object_size(&mut reader)?;
@@ -364,7 +367,10 @@ impl Pack {
             }
             ObjectType::HashDelta => {
                 // Read hash bytes to get the reference object hash(size depends on hash kind,e.g.,20 for SHA1,32 for SHA256)
-                let ref_sha = ObjectHash::from_stream(&mut reader).unwrap();
+
+                let ref_sha = ObjectHash::from_stream(&mut reader).map_err(|e| {
+                    GitError::InvalidPackFile(format!("Failed to read reference hash: {}", e))
+                })?;
                 // Offset is incremented by 20/32 bytes
                 *offset += get_hash_kind().size();
 
@@ -520,7 +526,10 @@ impl Pack {
         }
         log_info(i, self);
         let render_hash = reader.final_hash();
-        self.signature = ObjectHash::from_stream(&mut reader).unwrap();
+
+        self.signature = ObjectHash::from_stream(&mut reader).map_err(|e| {
+            GitError::InvalidPackFile(format!("Failed to read pack trailer hash: {}", e))
+        })?;
 
         if render_hash != self.signature {
             return Err(GitError::InvalidPackFile(format!(
@@ -554,11 +563,6 @@ impl Pack {
         );
         self.caches.clear(); // clear cached objects & stop threads
         assert_eq!(self.cache_objs_mem_used(), 0); // all the objs should be dropped until here
-
-        // impl in Drop Trait
-        // if self.clean_tmp {
-        //     self.caches.remove_tmp_dir();
-        // }
 
         Ok(())
     }
@@ -826,17 +830,15 @@ mod tests {
 
     #[test]
     fn test_decompress_data() {
-        let data = b"Hello, world!"; // Sample data to compress and then decompress
+        let data = b"Hello, world!";
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(data).unwrap();
         let compressed_data = encoder.finish().unwrap();
         let compressed_size = compressed_data.len();
 
-        // Create a cursor for the compressed data to simulate a BufRead source
         let mut cursor: Cursor<Vec<u8>> = Cursor::new(compressed_data);
         let expected_size = data.len();
 
-        // Decompress the data and assert correctness
         let result = Pack::decompress_data(&mut cursor, expected_size);
         match result {
             Ok((decompressed_data, bytes_read)) => {
@@ -850,9 +852,6 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "32")]
     fn test_pack_new_mem_limit_no_overflow_32bit() {
-        // In the old code, 1.2B * 4 produced an intermediate 4.8B value, which exceeds
-        // 32-bit usize::MAX (~4.29B) and overflowed before a later division; this test
-        // covers that former panic path.
         let mem_limit = 1_200_000_000usize;
         let tmp = PathBuf::from("/tmp/.cache_temp");
         let result = std::panic::catch_unwind(|| {
@@ -930,19 +929,8 @@ mod tests {
 
         let f = fs::File::open(source).unwrap();
         let mut buffered = BufReader::new(f);
-        let mut p = Pack::new(
-            Some(4),
-            Some(1024 * 1024 * 100), //try to avoid dead lock on CI servers with low memory
-            Some(tmp.clone()),
-            true,
-        );
-        let rt = p.decode(
-            &mut buffered,
-            |_obj| {
-                // println!("{:?} {}", obj.hash.to_string(), offset);
-            },
-            None::<fn(ObjectHash)>,
-        );
+        let mut p = Pack::new(Some(4), Some(1024 * 1024 * 100), Some(tmp.clone()), true);
+        let rt = p.decode(&mut buffered, |_obj| {}, None::<fn(ObjectHash)>);
         if let Err(e) = rt {
             fs::remove_dir_all(tmp).unwrap();
             panic!("Error: {e:?}");
@@ -952,7 +940,7 @@ mod tests {
     async fn test_pack_decode_with_large_file_with_delta_without_ref() {
         run_decode_large_with_delta("medium-sha1.pack", HashKind::Sha1).await;
         run_decode_large_with_delta("medium-sha256.pack", HashKind::Sha256).await;
-    } // it will be stuck on dropping `Pack` on Windows if `mem_size` is None, so we need `mimalloc`
+    }
 
     /// Helper function to run decode tests with large file stream
     async fn run_decode_large_stream(filename: &str, kind: HashKind) {
@@ -969,7 +957,6 @@ mod tests {
         let handle = tokio::spawn(async move { p.decode_stream(stream, tx, None).await });
         let count = Arc::new(AtomicUsize::new(0));
         let count_c = count.clone();
-        // in tests, RUNTIME is single-threaded, so `sync code` will block the tokio runtime
         let consume = tokio::spawn(async move {
             let mut cnt = 0;
             while let Some(_entry) = rx.recv().await {
@@ -1000,10 +987,10 @@ mod tests {
         let p = Pack::new(Some(4), Some(1024 * 1024 * 100), Some(tmp.clone()), true);
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let handle = p.decode_async(buffered, tx); // new thread
+        let handle = p.decode_async(buffered, tx);
         let mut cnt = 0;
         while let Some(_entry) = rx.recv().await {
-            cnt += 1; //use entry here
+            cnt += 1;
         }
         let p = handle.join().unwrap();
         assert_eq!(cnt, p.number);
@@ -1033,14 +1020,13 @@ mod tests {
         run_decode_with_delta_no_ref("medium-sha256.pack", HashKind::Sha256);
     }
 
-    #[test] // Take too long time
+    #[test]
     fn test_pack_decode_multi_task_with_large_file_with_delta_without_ref() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async move {
-            // For each hash kind, run two decode tasks concurrently to simulate multi-task pressure.
             for (kind, filename) in [
                 (HashKind::Sha1, "medium-sha1.pack"),
                 (HashKind::Sha256, "medium-sha256.pack"),
@@ -1050,5 +1036,41 @@ mod tests {
                 let _ = futures::future::join(f1, f2).await;
             }
         });
+    }
+
+    #[cfg(test)]
+    mod error_tests {
+        use super::*;
+        use crate::internal::pack::utils;
+        use std::io::Cursor;
+
+        #[test]
+        fn test_corrupt_pack_header() {
+            let corrupt_data = b"INVALID";
+            let mut reader = Cursor::new(corrupt_data);
+            let result = Pack::check_header(&mut reader);
+            assert!(result.is_err());
+        }
+
+        #[test]
+        fn test_incomplete_offset_delta() {
+            let incomplete = vec![0x80];
+            let mut reader = Cursor::new(incomplete);
+            let result = utils::read_offset_encoding(&mut reader);
+            assert!(result.is_err());
+        }
+
+        #[test]
+        fn test_zlib_decompression_error() {
+            let invalid_zlib_data = vec![0x00, 0x01, 0x02, 0x03];
+            let mut reader = Cursor::new(invalid_zlib_data);
+            let result = Pack::decompress_data(&mut reader, 100);
+            assert!(result.is_err());
+            let err_msg = result.unwrap_err().to_string();
+            assert!(
+                err_msg.contains("Zlib decompression failed")
+                    || err_msg.contains("Decompression error")
+            );
+        }
     }
 }
